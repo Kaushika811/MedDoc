@@ -2,6 +2,7 @@
 Stateless pipeline endpoint. No session required.
 """
 from fastapi import APIRouter, File, Form, UploadFile
+from fastapi.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.services.pipeline import run_pipeline
@@ -28,7 +29,8 @@ async def run_pipeline_endpoint(
             "validation_notes": [],
         }
     suffix = "." + (file.filename or "webm").split(".")[-1] if file.filename else ".webm"
-    return run_pipeline(
+    return await run_in_threadpool(
+        run_pipeline,
         content,
         qa_text=qa_text.strip() or None,
         model_name=settings.whisper_model,

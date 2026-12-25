@@ -78,6 +78,7 @@ export default function IntakeSession() {
   const [status, setStatus] = useState<SessionStatus>("idle");
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [proceeding, setProceeding] = useState(false);
   const [isDemo, setIsDemo] = useState(false);
   const [draftUpdating, setDraftUpdating] = useState(false);
   const [draftTriageLabel, setDraftTriageLabel] = useState<string>("Not ready");
@@ -100,8 +101,11 @@ export default function IntakeSession() {
   const lastSpeechTimeRef = useRef<number>(Date.now());
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
+  const currentChunksRef = useRef<Blob[]>([]);
+  const pendingUploadsRef = useRef<Array<{ blob: Blob; filename: string }>>([]);
+  const recorderMimeTypeRef = useRef<string>("audio/webm");
   const streamRef = useRef<MediaStream | null>(null);
+  const proceedInFlightRef = useRef(false);
   const speechSynthesisRef = useRef<SpeechSynthesisUtterance | null>(null);
   const progressiveExtractInFlightRef = useRef(false);
   const lastProgressiveExtractAtRef = useRef<number>(0);
@@ -572,7 +576,69 @@ export default function IntakeSession() {
         clearTimeout(silenceTimerRef.current);
         silenceTimerRef.current = null;
       }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch (e) {}
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
     };
+  }, []);
+
+  const finalizeCurrentRecording = useCallback(() => {
+    if (currentChunksRef.current.length === 0) {
+      return;
+    }
+    const mimeType = recorderMimeTypeRef.current || "audio/webm";
+    const filename = mimeType.includes("ogg") ? "chunk.ogg" : "chunk.webm";
+    const blob = new Blob(currentChunksRef.current, { type: mimeType });
+    if (blob.size > 0) {
+      pendingUploadsRef.current.push({ blob, filename });
+    }
+    currentChunksRef.current = [];
+  }, []);
+
+  const stopActiveRecording = useCallback(async () => {
+    const recorder = mediaRecorderRef.current;
+    const stream = streamRef.current;
+    if (recorder && recorder.state !== "inactive") {
+      await new Promise<void>((resolve) => {
+        const prevOnStop = recorder.onstop;
+        const prevOnError = recorder.onerror;
+        const finish = () => {
+          recorder.onstop = prevOnStop;
+          recorder.onerror = prevOnError;
+          finalizeCurrentRecording();
+          resolve();
+        };
+        recorder.onstop = () => finish();
+        recorder.onerror = () => finish();
+        recorder.stop();
+      });
+    } else {
+      finalizeCurrentRecording();
+    }
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+    setStatus((prev) => (prev === "listening" ? "paused" : prev));
+  }, [finalizeCurrentRecording]);
+
+  const uploadPendingRecordings = useCallback(async (sid: string): Promise<TranscriptLine[] | null> => {
+    let lastTranscript: TranscriptLine[] | null = null;
+    while (pendingUploadsRef.current.length > 0) {
+      const segment = pendingUploadsRef.current[0];
+      const result = await uploadAudio(sid, segment.blob, segment.filename);
+      lastTranscript = result.transcript as TranscriptLine[];
+      setTranscript(lastTranscript);
+      pendingUploadsRef.current.shift();
+    }
+    return lastTranscript;
   }, []);
 
   const handleStartListening = useCallback(async () => {
@@ -585,11 +651,12 @@ export default function IntakeSession() {
       }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
-      recordedChunksRef.current = [];
+      currentChunksRef.current = [];
       const mime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "audio/ogg";
+      recorderMimeTypeRef.current = mime;
       const recorder = new MediaRecorder(stream, { mimeType: mime });
       recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) recordedChunksRef.current.push(e.data);
+        if (e.data.size > 0) currentChunksRef.current.push(e.data);
       };
       mediaRecorderRef.current = recorder;
       recorder.start(5000);
@@ -600,31 +667,20 @@ export default function IntakeSession() {
   }, [sessionId, caseContext, stopListeningForAnswer]);
 
   const handlePauseListening = useCallback(async () => {
-    const recorder = mediaRecorderRef.current;
-    const stream = streamRef.current;
-    if (recorder && recorder.state !== "inactive") {
-      await new Promise<void>((resolve) => {
-        recorder.onstop = () => resolve();
-        recorder.stop();
-      });
-    }
-    if (stream) {
-      stream.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    mediaRecorderRef.current = null;
-    setStatus("paused");
+    await stopActiveRecording();
 
     const sid = sessionId;
-    if (sid && recordedChunksRef.current.length > 0) {
+    if (sid && pendingUploadsRef.current.length > 0) {
       setUploading(true);
       setApiError(null);
       try {
-        const blob = new Blob(recordedChunksRef.current, { type: "audio/webm" });
-        const { transcript: nextTranscript } = await uploadAudio(sid, blob, "chunk.webm");
-        setTranscript(nextTranscript as TranscriptLine[]);
-        recordedChunksRef.current = [];
-        if (caseContext === "non-emergency" && nextTranscript.length > 0 && questions.length === 0) {
+        const nextTranscript = await uploadPendingRecordings(sid);
+        if (
+          nextTranscript &&
+          caseContext === "non-emergency" &&
+          nextTranscript.length > 0 &&
+          questions.length === 0
+        ) {
           const { questions: qs } = await generateQuestions(sid);
           setQuestions(qs as FollowUpQuestion[]);
           setCurrentQuestionIndex(0);
@@ -635,12 +691,32 @@ export default function IntakeSession() {
         setUploading(false);
       }
     }
-  }, [sessionId, caseContext, questions.length]);
+  }, [sessionId, caseContext, questions.length, stopActiveRecording, uploadPendingRecordings]);
 
-  const handleProceed = useCallback(() => {
+  const handleProceed = useCallback(async () => {
+    if (!sessionId || proceedInFlightRef.current || uploading) return;
+    proceedInFlightRef.current = true;
+    setProceeding(true);
+    setApiError(null);
     stopListeningForAnswer();
-    if (sessionId) navigate("/form", { state: { sessionId } });
-  }, [navigate, sessionId, stopListeningForAnswer]);
+    try {
+      await stopActiveRecording();
+      if (pendingUploadsRef.current.length > 0) {
+        setUploading(true);
+        try {
+          await uploadPendingRecordings(sessionId);
+        } finally {
+          setUploading(false);
+        }
+      }
+      navigate("/form", { state: { sessionId } });
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : "Failed to upload audio before proceeding");
+    } finally {
+      proceedInFlightRef.current = false;
+      setProceeding(false);
+    }
+  }, [navigate, sessionId, stopListeningForAnswer, stopActiveRecording, uploadPendingRecordings, uploading]);
 
   // Speaker roles are determined automatically by the backend (heuristics + optional Gemini fallback).
   // No manual speaker editing UI is shown during paused state.
@@ -1255,9 +1331,9 @@ export default function IntakeSession() {
           <Button 
             onClick={handleProceed} 
             className="gap-2 sm:ml-auto"
-            disabled={!sessionId}
+            disabled={!sessionId || proceeding || uploading}
           >
-            Proceed to Live Case Summary
+            {proceeding || uploading ? "Uploading & Transcribing..." : "Proceed to Live Case Summary"}
             <ArrowRight className="h-4 w-4" />
           </Button>
         </div>

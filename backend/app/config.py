@@ -7,6 +7,13 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-2.0-flash"
     whisper_model: str = "base"
     spacy_model: str = "en_core_web_sm"
+    sarvam_api_key: str = ""
+    transcription_provider: str = "whisper"
+    sarvam_model: str = "saaras:v4"
+    sarvam_mode: str = "translate"
+    sarvam_fallback_to_whisper: bool = True
+    sarvam_poll_interval: int = 2
+    sarvam_timeout_seconds: int = 120
 
     class Config:
         env_file = ".env"

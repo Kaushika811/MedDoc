@@ -1,19 +1,20 @@
 """
-Whisper-based transcription. Uses local openai-whisper by default.
+Speech-to-text transcription service supporting local Whisper and Sarvam AI Batch API.
 """
 import json
+import logging
 import os
 import tempfile
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from app.config import settings
 from app.models import TranscriptLine
 
 
+logger = logging.getLogger(__name__)
 _whisper_model = None
 
 
@@ -178,6 +179,152 @@ Utterance:
         return "Unknown"
 
 
+def _format_timestamp(start_seconds: Optional[float | int]) -> str:
+    """Format seconds into MM:SS or HH:MM:SS."""
+    if start_seconds is None:
+        return "00:00"
+    try:
+        total_secs = max(0, int(float(start_seconds)))
+    except (TypeError, ValueError):
+        return "00:00"
+    mins, secs = divmod(total_secs, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def _parse_sarvam_output(data: Any) -> list[TranscriptLine]:
+    """
+    Parse Sarvam Batch API JSON output into TranscriptLine items.
+
+    Preference order:
+    1. diarized_transcript.entries
+    2. segments
+    3. top-level transcript
+    """
+    if not isinstance(data, dict):
+        raise ValueError("Malformed Sarvam output: expected JSON object")
+
+    lines: list[TranscriptLine] = []
+
+    diarized = data.get("diarized_transcript")
+    entries = diarized.get("entries") if isinstance(diarized, dict) else None
+    if isinstance(entries, list) and entries:
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            text = (entry.get("transcript") or entry.get("text") or "").strip()
+            if not text:
+                continue
+            ts = _format_timestamp(entry.get("start_time_seconds", entry.get("start")))
+            lines.append(
+                TranscriptLine(
+                    id=len(lines) + 1,
+                    text=text,
+                    speaker=_classify_speaker_role(text),
+                    timestamp=ts,
+                )
+            )
+        return lines
+
+    segments = data.get("segments")
+    if isinstance(segments, list) and segments:
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            text = (seg.get("text") or seg.get("transcript") or "").strip()
+            if not text:
+                continue
+            ts = _format_timestamp(seg.get("start", seg.get("start_time_seconds")))
+            lines.append(
+                TranscriptLine(
+                    id=len(lines) + 1,
+                    text=text,
+                    speaker=_classify_speaker_role(text),
+                    timestamp=ts,
+                )
+            )
+        return lines
+
+    if "transcript" in data and isinstance(data.get("transcript"), str):
+        text = data["transcript"].strip()
+        if not text:
+            return []
+        return [
+            TranscriptLine(
+                id=1,
+                text=text,
+                speaker=_classify_speaker_role(text),
+                timestamp="00:00",
+            )
+        ]
+
+    if isinstance(entries, list) or isinstance(segments, list):
+        return []
+
+    raise ValueError("Malformed Sarvam output: missing diarized_transcript, segments, and transcript")
+
+
+def _transcribe_with_sarvam_path(
+    audio_path: Path,
+    *,
+    api_key: str,
+    model: str,
+    mode: str,
+    poll_interval: int,
+    timeout_seconds: int,
+) -> list[TranscriptLine]:
+    """Run Sarvam Batch speech-to-text on a local audio file and parse results."""
+    from sarvamai import SarvamAI
+
+    client = SarvamAI(api_subscription_key=api_key)
+    job = client.speech_to_text_job.create_job(
+        model=model,
+        mode=mode,
+        with_diarization=True,
+        timestamp_granularity="segment",
+    )
+
+    if not job.upload_files(file_paths=[str(audio_path)]):
+        raise RuntimeError("Sarvam Batch API failed to upload audio file")
+
+    job.start()
+    job.wait_until_complete(poll_interval=poll_interval, timeout=timeout_seconds)
+
+    if job.is_failed():
+        file_results = None
+        try:
+            file_results = job.get_file_results()
+        except Exception:
+            pass
+        raise RuntimeError(f"Sarvam Batch job failed (details={file_results})")
+
+    with tempfile.TemporaryDirectory() as output_dir:
+        if not job.download_outputs(output_dir=output_dir):
+            raise RuntimeError("Sarvam Batch API failed to download job outputs")
+
+        json_files = sorted(Path(output_dir).glob("*.json"))
+        if not json_files:
+            raise RuntimeError("Sarvam Batch job completed without JSON output files")
+
+        all_lines: list[TranscriptLine] = []
+        for jf in json_files:
+            raw_text = jf.read_text(encoding="utf-8")
+            data = json.loads(raw_text)
+            parsed = _parse_sarvam_output(data)
+            for item in parsed:
+                all_lines.append(
+                    TranscriptLine(
+                        id=len(all_lines) + 1,
+                        text=item.text,
+                        speaker=item.speaker,
+                        timestamp=item.timestamp,
+                    )
+                )
+        return all_lines
+
+
 def transcribe_audio(
     audio_path: Path,
     *,
@@ -189,12 +336,8 @@ def transcribe_audio(
     - Supports multilingual speech (e.g. English + Tamil) in the same recording.
     - Whisper auto-detects the spoken language and **translates everything into
       standard English text**, so downstream extraction logic can stay language-agnostic.
-    - Whisper does not diarize; we assign speaker as "Unknown" and split by segments.
     """
     model = _get_whisper_model(model_name)
-    # Translation mode: auto-detect spoken language (e.g. Tamil or English)
-    # and always produce English text. This keeps downstream extraction simple
-    # and consistent regardless of input language.
     result = model.transcribe(
         str(audio_path),
         task="translate",
@@ -206,25 +349,16 @@ def transcribe_audio(
     )
     segments = result.get("segments") or []
     lines: list[TranscriptLine] = []
-    for i, seg in enumerate(segments):
+    for seg in segments:
         text = (seg.get("text") or "").strip()
         if not text:
             continue
-        start = seg.get("start") or 0
-        # Format timestamp as HH:MM:SS or MM:SS
-        total_secs = int(start)
-        mins, secs = divmod(total_secs, 60)
-        hrs, mins = divmod(mins, 60)
-        if hrs > 0:
-            ts = f"{hrs:02d}:{mins:02d}:{secs:02d}"
-        else:
-            ts = f"{mins:02d}:{secs:02d}"
-
+        ts = _format_timestamp(seg.get("start") or 0)
         speaker_role = _classify_speaker_role(text)
 
         lines.append(
             TranscriptLine(
-                id=i + 1,
+                id=len(lines) + 1,
                 text=text,
                 speaker=speaker_role,  # Doctor / Patient / Caregiver / Unknown
                 timestamp=ts,
@@ -239,11 +373,50 @@ def transcribe_audio_bytes(
     model_name: str = "base",
     filename_suffix: str = ".webm",
 ) -> list[TranscriptLine]:
-    """Transcribe from in-memory audio bytes (e.g. uploaded file)."""
+    """Transcribe from in-memory audio bytes using the configured STT provider."""
+    provider = (settings.transcription_provider or "whisper").strip().lower()
+    if provider not in {"whisper", "sarvam"}:
+        raise ValueError(f"Unsupported TRANSCRIPTION_PROVIDER: {settings.transcription_provider}")
+
+    if provider == "sarvam":
+        api_key = (settings.sarvam_api_key or "").strip()
+        if not api_key:
+            raise ValueError("SARVAM_API_KEY is required when TRANSCRIPTION_PROVIDER=sarvam")
+
     with tempfile.NamedTemporaryFile(suffix=filename_suffix, delete=False) as f:
         f.write(audio_bytes)
         path = Path(f.name)
     try:
-        return transcribe_audio(path, model_name=model_name)
+        if provider == "whisper":
+            logger.info("Transcription provider selected: whisper (model=%s)", model_name)
+            return transcribe_audio(path, model_name=model_name)
+
+        logger.info(
+            "Transcription provider selected: sarvam (model=%s, mode=%s)",
+            settings.sarvam_model,
+            settings.sarvam_mode,
+        )
+        try:
+            lines = _transcribe_with_sarvam_path(
+                path,
+                api_key=settings.sarvam_api_key.strip(),
+                model=settings.sarvam_model,
+                mode=settings.sarvam_mode,
+                poll_interval=settings.sarvam_poll_interval,
+                timeout_seconds=settings.sarvam_timeout_seconds,
+            )
+            logger.info("Sarvam transcription succeeded (segments=%d)", len(lines))
+            return lines
+        except Exception as sarvam_err:
+            logger.warning("Sarvam transcription failed: %s", sarvam_err)
+            if not settings.sarvam_fallback_to_whisper:
+                raise RuntimeError(f"Sarvam transcription failed: {sarvam_err}") from sarvam_err
+            logger.warning("Attempting Whisper fallback (model=%s)", model_name)
+            try:
+                return transcribe_audio(path, model_name=model_name)
+            except Exception as whisper_err:
+                raise RuntimeError(
+                    f"Sarvam transcription failed ({sarvam_err}); Whisper fallback failed ({whisper_err})"
+                ) from whisper_err
     finally:
         path.unlink(missing_ok=True)

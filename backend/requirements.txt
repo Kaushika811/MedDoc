@@ -3,8 +3,9 @@ fastapi==0.115.6
 uvicorn[standard]==0.32.1
 python-multipart==0.0.17
 
-# AI: Whisper, LLM, spaCy
+# AI: Whisper, Sarvam, LLM, spaCy
 openai-whisper==20231117
+sarvamai>=0.1.50
 openai>=1.0.0
 spacy>=3.7.0
 

@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, Response
+from fastapi.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
 
@@ -108,14 +109,19 @@ async def upload_audio(session_id: str, file: UploadFile = File(...)):
         return {"appended": 0, "transcript": s.get("transcript") or []}
     suffix = "." + (file.filename or "webm").split(".")[-1] if file.filename else ".webm"
     try:
-        lines = transcribe_audio_bytes(content, model_name=settings.whisper_model, filename_suffix=suffix)
+        lines = await run_in_threadpool(
+            transcribe_audio_bytes,
+            content,
+            model_name=settings.whisper_model,
+            filename_suffix=suffix,
+        )
     except Exception as e:
         logger.exception("Transcription failed for session %s", session_id)
         msg = str(e) if str(e) else "Transcription failed"
         if "ffmpeg" in msg.lower() or "no such file or directory" in msg.lower() and "ffmpeg" in msg:
             msg = "ffmpeg is not installed or not on PATH. Install ffmpeg (e.g. brew install ffmpeg on macOS) and restart the server."
         raise HTTPException(status_code=422, detail=msg)
-    # Append with unique ids
+    # Append with unique ids, preserving Unknown whenever clinical role is uncertain.
     existing = s.get("transcript") or []
     base_id = max((line.get("id") or 0) for line in existing) if existing else 0
     new_lines = [
@@ -127,23 +133,6 @@ async def upload_audio(session_id: str, file: UploadFile = File(...)):
         }
         for i, line in enumerate(lines)
     ]
-
-    # If Whisper/heuristics couldn't confidently classify the speaker for this
-    # chunk, infer a single role for all new lines:
-    # - If any line has a non-"Unknown" speaker, propagate that to Unknowns.
-    # - Otherwise, if this is the first audio for the session, default to "Patient".
-    non_unknown_speakers = {l["speaker"] for l in new_lines if l["speaker"] != "Unknown"}
-    default_speaker: str | None = None
-    if non_unknown_speakers:
-        # If we somehow saw multiple different roles, just pick one (very rare).
-        default_speaker = next(iter(non_unknown_speakers))
-    elif not existing:
-        default_speaker = "Patient"
-
-    if default_speaker:
-        for l in new_lines:
-            if l["speaker"] == "Unknown":
-                l["speaker"] = default_speaker
 
     store.append_transcript_lines(session_id, new_lines)
     s = store.get(session_id)
