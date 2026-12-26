@@ -1,11 +1,13 @@
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Activity, Clock, Target, TrendingUp, PlayCircle, ArrowRight } from "lucide-react";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { Activity, Clock, Target, TrendingUp, PlayCircle, ArrowRight, RefreshCw, Eye, Pencil, FileText } from "lucide-react";
 import { motion, animate } from "framer-motion";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { getDashboardStats, getSession } from "@/lib/api";
+import { getDashboardStats, getSession, listSessions, type SessionListItem } from "@/lib/api";
 
 // Animated counter hook
 function useAnimatedCounter(target: number, duration: number = 2) {
@@ -134,12 +136,60 @@ export default function Dashboard() {
     buildStatsFromApi({ active_sessions: 0, pending_review: 0, approved_today: 0 })
   );
   const [loadingDemo, setLoadingDemo] = useState(false);
+  const [sessions, setSessions] = useState<SessionListItem[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
+  const [sessionLimit, setSessionLimit] = useState(10);
+  const [hoveredSessionId, setHoveredSessionId] = useState<string | null>(null);
+
+  const fetchSessions = useCallback(async (limitValue: number) => {
+    setSessionsLoading(true);
+    setSessionsError(null);
+    try {
+      const rows = await listSessions({ include_approved: true, limit: limitValue });
+      setSessions(rows);
+    } catch (err) {
+      setSessionsError(err instanceof Error ? err.message : "Failed to load session history");
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     getDashboardStats()
       .then((data) => setStats(buildStatsFromApi(data)))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    fetchSessions(sessionLimit);
+  }, [fetchSessions, sessionLimit]);
+
+  const getSessionStatusLabel = (s: SessionListItem) => {
+    if (s.approved) return "Approved";
+    if (s.mode === "review_pending" || s.mode === "review-pending") return "Pending Review";
+    return "Active";
+  };
+
+  const getStatusBadgeClass = (s: SessionListItem) => {
+    if (s.approved) return "bg-success/10 text-success border-success/30";
+    if (s.mode === "review_pending" || s.mode === "review-pending") {
+      return "bg-amber-500/10 text-amber-600 border-amber-500/30";
+    }
+    return "bg-primary/10 text-primary border-primary/30";
+  };
+
+  const openSessionForm = (session: SessionListItem, viewMode: "view" | "edit") => {
+    if (viewMode === "edit" && session.approved) return;
+    navigate("/review", {
+      state: {
+        sessionId: session.id,
+        viewMode,
+        fromHistory: true,
+        approved: session.approved,
+      },
+    });
+  };
 
   const handleOpenDemoCase = async (sessionId: string) => {
     setLoadingDemo(true);
@@ -211,6 +261,173 @@ export default function Dashboard() {
             <StatCard key={stat.label} stat={stat} index={index} />
           ))}
         </div>
+
+        {/* Session History */}
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.4, duration: 0.6 }}
+          className="mb-10 space-y-4"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <h3 className="text-lg font-semibold text-foreground flex items-center gap-2">
+                <FileText className="h-5 w-5 text-primary" />
+                Session History
+              </h3>
+              <p className="text-sm text-muted-foreground">
+                Access previously recorded consultations and their clinical documentation.
+              </p>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => fetchSessions(sessionLimit)}
+              disabled={sessionsLoading}
+              className="gap-2 self-start sm:self-auto"
+            >
+              <RefreshCw className={`h-4 w-4 ${sessionsLoading ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+          </div>
+
+          <Card className="border-border/50 bg-card/60 backdrop-blur-sm">
+            <CardContent className="p-0">
+              {sessionsLoading && sessions.length === 0 ? (
+                <div className="p-8 text-center text-sm text-muted-foreground">
+                  Loading session history...
+                </div>
+              ) : sessionsError ? (
+                <div className="p-8 text-center space-y-3">
+                  <p className="text-sm text-destructive">{sessionsError}</p>
+                  <Button variant="outline" size="sm" onClick={() => fetchSessions(sessionLimit)}>
+                    Try Again
+                  </Button>
+                </div>
+              ) : sessions.length === 0 ? (
+                <div className="p-8 text-center text-sm text-muted-foreground">
+                  No consultation sessions found.
+                </div>
+              ) : (
+                <TooltipProvider delayDuration={150}>
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Session ID</TableHead>
+                        <TableHead>Patient Name</TableHead>
+                        <TableHead>Date</TableHead>
+                        <TableHead>Case Type</TableHead>
+                        <TableHead>Status</TableHead>
+                        <TableHead className="w-[88px] text-right">Actions</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {sessions.map((session) => {
+                        const isHovered = hoveredSessionId === session.id;
+                        return (
+                          <TableRow
+                            key={session.id}
+                            onMouseEnter={() => setHoveredSessionId(session.id)}
+                            onMouseLeave={() => setHoveredSessionId((prev) => (prev === session.id ? null : prev))}
+                            className="group transition-colors hover:bg-muted/50"
+                          >
+                            <TableCell className="font-mono text-xs font-medium">
+                              {session.id}
+                            </TableCell>
+                            <TableCell>
+                              {session.patient_name ? (
+                                <span className="font-medium text-foreground">{session.patient_name}</span>
+                              ) : (
+                                <span className="text-muted-foreground italic">Not available</span>
+                              )}
+                            </TableCell>
+                            <TableCell className="text-xs text-muted-foreground">
+                              {new Date(session.started_at).toLocaleString()}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant="outline" className="text-xs">
+                                {session.context === "emergency" ? "Emergency" : "Non-emergency"}
+                              </Badge>
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant="outline" className={`text-xs ${getStatusBadgeClass(session)}`}>
+                                {getSessionStatusLabel(session)}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="w-[88px] text-right">
+                              <div
+                                data-testid={`row-actions-${session.id}`}
+                                className={`inline-flex items-center justify-end gap-1 transition-opacity duration-150 [@media(hover:none)]:opacity-100 ${
+                                  isHovered
+                                    ? "opacity-100"
+                                    : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                                }`}
+                              >
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon"
+                                      className="h-8 w-8 focus-visible:ring-2"
+                                      aria-label={`View Form for ${session.id}`}
+                                      onClick={() => openSessionForm(session, "view")}
+                                    >
+                                      <Eye className="h-4 w-4" />
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent>View Form</TooltipContent>
+                                </Tooltip>
+
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <span className="inline-flex">
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon"
+                                        className="h-8 w-8 focus-visible:ring-2"
+                                        aria-label={
+                                          session.approved
+                                            ? `Edit Form for ${session.id} (Approved records are read-only)`
+                                            : `Edit Form for ${session.id}`
+                                        }
+                                        disabled={session.approved}
+                                        onClick={() => openSessionForm(session, "edit")}
+                                      >
+                                        <Pencil className="h-4 w-4" />
+                                      </Button>
+                                    </span>
+                                  </TooltipTrigger>
+                                  <TooltipContent>
+                                    {session.approved ? "Approved records are read-only" : "Edit Form"}
+                                  </TooltipContent>
+                                </Tooltip>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </TooltipProvider>
+              )}
+            </CardContent>
+          </Card>
+
+          {sessions.length >= sessionLimit && (
+            <div className="flex justify-center">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setSessionLimit((prev) => prev + 10)}
+                disabled={sessionsLoading}
+              >
+                Load More Sessions
+              </Button>
+            </div>
+          )}
+        </motion.div>
 
         {/* Demo Cases Fallback */}
         <motion.div

@@ -1,5 +1,6 @@
 from datetime import datetime
 from io import BytesIO
+from typing import Optional
 
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -15,9 +16,10 @@ def _draw_header_footer(canvas_obj, doc):
     """Draw header and footer on each page"""
     canvas_obj.saveState()
     
-    # Get session_id and approved_at from doc attributes
+    # Get session_id, approval status, and approved_at from doc attributes
     session_id = getattr(doc, 'session_id', 'N/A')
-    approved_at = getattr(doc, 'approved_at', datetime.utcnow())
+    is_approved = getattr(doc, 'is_approved', True)
+    approved_at = getattr(doc, 'approved_at', None)
     
     # Header
     canvas_obj.setFillColor(colors.HexColor("#1E3A8A"))  # Medical blue
@@ -33,16 +35,27 @@ def _draw_header_footer(canvas_obj, doc):
     # Footer
     canvas_obj.setFillColor(colors.HexColor("#6B7280"))
     canvas_obj.setFont("Times-Roman", 8)
-    footer_text = f"Session ID: {session_id} | Approved: {approved_at.strftime('%Y-%m-%d %H:%M UTC')}"
+    if is_approved and approved_at is not None:
+        footer_text = f"Session ID: {session_id} | Approved: {approved_at.strftime('%Y-%m-%d %H:%M UTC')}"
+    elif is_approved:
+        footer_text = f"Session ID: {session_id} | Status: Clinician Approved"
+    else:
+        footer_text = f"Session ID: {session_id} | Status: Draft - Pending Clinical Approval"
     canvas_obj.drawCentredString(A4[0]/2, 10*mm, footer_text)
     
     canvas_obj.restoreState()
 
 
-def build_review_pdf(form: ReviewFormData, session_id: str, approved_at: datetime) -> bytes:
+def build_review_pdf(
+    form: ReviewFormData,
+    session_id: str,
+    approved_at: Optional[datetime] = None,
+    *,
+    is_approved: bool = True,
+) -> bytes:
     """
-    Build a clinician-friendly PDF for a finalized ReviewFormData.
-    Modern medical form layout with structured sections and professional formatting.
+    Build a clinician-friendly PDF for a ReviewFormData.
+    Supports both clinician-approved and draft/pending documents.
 
     The PDF is generated entirely in memory and returned as bytes. It is not
     stored on disk by this function.
@@ -61,6 +74,7 @@ def build_review_pdf(form: ReviewFormData, session_id: str, approved_at: datetim
     )
     doc.session_id = session_id
     doc.approved_at = approved_at
+    doc.is_approved = is_approved
 
     styles = getSampleStyleSheet()
     
@@ -109,12 +123,17 @@ def build_review_pdf(form: ReviewFormData, session_id: str, approved_at: datetim
     elements = []
     
     # Status badge at top
-    status_data = [
-        ["STATUS: CLINICIAN APPROVED", f"Date: {approved_at.strftime('%Y-%m-%d %H:%M UTC')}"],
-    ]
+    if is_approved:
+        date_label = f"Date: {approved_at.strftime('%Y-%m-%d %H:%M UTC')}" if approved_at else "Clinician Approved"
+        status_data = [["STATUS: CLINICIAN APPROVED", date_label]]
+        badge_bg = colors.HexColor("#10B981")
+    else:
+        status_data = [["STATUS: DRAFT – PENDING CLINICAL APPROVAL", "Not Yet Approved"]]
+        badge_bg = colors.HexColor("#D97706")
+
     status_table = Table(status_data, colWidths=[100*mm, 55*mm])
     status_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#10B981")),  # Green
+        ("BACKGROUND", (0, 0), (0, 0), badge_bg),
         ("BACKGROUND", (1, 0), (1, 0), colors.HexColor("#F3F4F6")),
         ("TEXTCOLOR", (0, 0), (0, 0), colors.white),
         ("FONTNAME", (0, 0), (-1, -1), heading_font),

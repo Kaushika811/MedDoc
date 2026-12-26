@@ -3,7 +3,7 @@ Sessions, transcript, audio upload, extraction, summary, review, approve.
 """
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, Response
@@ -66,6 +66,23 @@ def create_session(body: SessionCreate):
     return {"id": sid, "session": _to_response(session)}
 
 
+def _extract_patient_name(s: dict) -> Optional[str]:
+    """Return patient name from saved review_form or live_summary, or None if unavailable."""
+    review_form = s.get("review_form")
+    if isinstance(review_form, dict):
+        name = (review_form.get("patientName") or "").strip()
+        if name:
+            return name
+    live_summary = s.get("live_summary")
+    if isinstance(live_summary, dict):
+        pn = live_summary.get("patientName")
+        if isinstance(pn, dict):
+            name = (pn.get("value") or "").strip()
+            if name:
+                return name
+    return None
+
+
 @router.get("", response_model=list)
 def list_sessions(include_approved: bool = True, limit: int = 50):
     """List sessions for dashboard/list views."""
@@ -79,6 +96,8 @@ def list_sessions(include_approved: bool = True, limit: int = 50):
             "started_at": s["started_at"],
             "last_updated_at": s["last_updated_at"],
             "tags": s.get("tags"),
+            "patient_name": _extract_patient_name(s),
+            "approved": bool(s.get("approved")),
         }
         for s in sessions
     ]
@@ -121,22 +140,19 @@ async def upload_audio(session_id: str, file: UploadFile = File(...)):
         if "ffmpeg" in msg.lower() or "no such file or directory" in msg.lower() and "ffmpeg" in msg:
             msg = "ffmpeg is not installed or not on PATH. Install ffmpeg (e.g. brew install ffmpeg on macOS) and restart the server."
         raise HTTPException(status_code=422, detail=msg)
-    # Append with unique ids, preserving Unknown whenever clinical role is uncertain.
-    existing = s.get("transcript") or []
-    base_id = max((line.get("id") or 0) for line in existing) if existing else 0
+    # Append with sequential IDs allocated transactionally inside the storage layer.
     new_lines = [
         {
-            "id": base_id + i + 1,
             "text": line.text,
             "speaker": line.speaker,
             "timestamp": line.timestamp,
         }
-        for i, line in enumerate(lines)
+        for line in lines
     ]
 
-    store.append_transcript_lines(session_id, new_lines)
+    persisted_lines = store.append_transcript_lines(session_id, new_lines)
     s = store.get(session_id)
-    return {"appended": len(new_lines), "transcript": s.get("transcript") or []}
+    return {"appended": len(persisted_lines), "transcript": (s.get("transcript") if s else None) or []}
 
 
 @router.get("/{session_id}/transcript")
@@ -348,12 +364,46 @@ def get_review_form(session_id: str):
 
 @router.put("/{session_id}/review")
 def save_review_form(session_id: str, body: ReviewFormData):
-    """Save edits from Review page."""
+    """Save edits from Review page. Approved sessions are read-only."""
     s = store.get(session_id)
     if not s:
         raise HTTPException(status_code=404, detail="Session not found")
+    if s.get("approved"):
+        raise HTTPException(status_code=409, detail="Approved sessions are read-only and cannot be edited.")
     store.set_review_form(session_id, body)
     return {"ok": True}
+
+
+@router.get("/{session_id}/pdf")
+def download_session_pdf(session_id: str):
+    """
+    Generate and return a PDF for any session (approved or pending) without modifying
+    the session's approval status or saved form.
+    """
+    s = store.get(session_id)
+    if not s:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    review_data = s.get("review_form")
+    if review_data:
+        form = ReviewFormData.model_validate(review_data)
+    else:
+        summary = s.get("live_summary")
+        if not summary:
+            raise HTTPException(status_code=400, detail="No review form or summary available to generate PDF.")
+        transcript = s.get("transcript") or []
+        transcript_text = " ".join((line.get("text") or "") for line in transcript)
+        form = summary_to_review_form(summary, s.get("questions"), transcript_text)
+
+    is_approved = bool(s.get("approved"))
+    approved_at = s.get("approved_at") if is_approved else None
+    pdf_bytes = build_review_pdf(form, session_id=session_id, approved_at=approved_at, is_approved=is_approved)
+    filename = f"{session_id}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.post("/{session_id}/approve")
@@ -387,9 +437,10 @@ def approve_session(session_id: str):
 
     # Mark as approved (timestamps etc.) before generating the PDF
     store.approve(session_id)
-    approved_at: datetime = s.get("approved_at") or datetime.utcnow()
+    updated = store.get(session_id)
+    approved_at: datetime = (updated.get("approved_at") if updated else None) or datetime.now(timezone.utc)
 
-    pdf_bytes = build_review_pdf(form, session_id=session_id, approved_at=approved_at)
+    pdf_bytes = build_review_pdf(form, session_id=session_id, approved_at=approved_at, is_approved=True)
     filename = f"{session_id}.pdf"
 
     return Response(

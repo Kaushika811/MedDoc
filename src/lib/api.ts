@@ -151,9 +151,36 @@ export interface DashboardStats {
   avg_time_saved_percent?: number;
 }
 
+export interface SessionListItem {
+  id: string;
+  context: CaseContext;
+  mode: string;
+  listening_status: string;
+  started_at: string;
+  last_updated_at: string;
+  tags?: string[];
+  patient_name?: string | null;
+  approved: boolean;
+}
+
 // --- Sessions ---
 export function createSession(context: CaseContext): Promise<{ id: string; session: SessionSummary }> {
   return request("/api/sessions", { method: "POST", body: { context } });
+}
+
+export function listSessions(params?: {
+  include_approved?: boolean;
+  limit?: number;
+}): Promise<SessionListItem[]> {
+  const query = new URLSearchParams();
+  if (params?.include_approved !== undefined) {
+    query.set("include_approved", String(params.include_approved));
+  }
+  if (params?.limit !== undefined) {
+    query.set("limit", String(params.limit));
+  }
+  const qs = query.toString();
+  return request(`/api/sessions${qs ? `?${qs}` : ""}`);
 }
 
 export function getSession(sessionId: string): Promise<SessionSummary> {
@@ -222,6 +249,25 @@ export async function approveSession(sessionId: string): Promise<Blob> {
     throw new Error(errText || `HTTP ${res.status}`);
   }
   return res.blob();
+}
+
+export async function downloadSessionPdf(sessionId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/sessions/${sessionId}/pdf`, {
+    method: "GET",
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(errText || `HTTP ${res.status}`);
+  }
+  const blob = await res.blob();
+  const url = window.URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${sessionId}.pdf`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.URL.revokeObjectURL(url);
 }
 
 export async function exportEmrSession(sessionId: string): Promise<Record<string, unknown>> {

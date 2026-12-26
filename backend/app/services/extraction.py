@@ -1092,7 +1092,11 @@ def _extract_heuristic(combined: str) -> LiveSummaryState:
             else:
                 bp_str = ""
 
-        hr_m = re.search(r"(?:heart rate|pulse|hr)\s*[:\s]*(\d{2,3})\s*(?:bpm|per minute)?", text, re.I)
+        hr_m = re.search(
+            r"\b(?:heart\s+rate|pulse|hr)\b\s*(?:is|was|of|at|:)?\s*(\d{2,3})(?![/\d%])\s*(?:bpm|beats\s*(?:per\s+minute|/min)|per\s+minute|/min)?\b",
+            text,
+            re.I,
+        )
         if hr_m:
             hr_str = hr_m.group(1) + " bpm"
         else:
@@ -1106,7 +1110,17 @@ def _extract_heuristic(combined: str) -> LiveSummaryState:
             else:
                 hr_str = ""
 
-        temp_m = re.search(r"(?:temp(?:erature)?)\s*[:\s]*(\d{2,3}\.?\d*)\s*°?\s*(?:degrees?\s*)?(?:fahrenheit|celsius|f|c)?", text, re.I)
+        temp_m = re.search(
+            r"\b(?:temp(?:erature)?)\b\s*(?:is|was|of|at|:)?\s*(\d{2,3}(?:\.\d+)?)(?![/\d%])\s*(?:°\s*)?(?:degrees?\s*)?(?:fahrenheit|celsius|f|c)?\b",
+            text,
+            re.I,
+        )
+        if not temp_m:
+            temp_m = re.search(
+                r"(?<![\d%./])\b(\d{2,3}(?:\.\d+)?)(?![/\d%])\s*(?:°\s*[fc]\b|degrees?\s*(?:fahrenheit|celsius|[fc])\b)",
+                text,
+                re.I,
+            )
         if temp_m:
             temp_str = f"{temp_m.group(1)}"
         else:
@@ -1120,7 +1134,11 @@ def _extract_heuristic(combined: str) -> LiveSummaryState:
             else:
                 temp_str = ""
 
-        rr_m = re.search(r"(?:resp(?:iratory)?\s*(?:rate|date)|rr)\s*[:\s]*(\d{1,2})\s*(?:/min|per minute)?", text, re.I)
+        rr_m = re.search(
+            r"\b(?:resp(?:iratory)?\s*(?:rate|date)|rr)\b\s*(?:is|was|of|at|:)?\s*(\d{1,2})(?![/\d.%])\s*(?:/min|per\s+minute|breaths(?:\s+per\s+minute)?)?\b",
+            text,
+            re.I,
+        )
         if rr_m:
             rr_str = rr_m.group(1) + "/min"
         else:
@@ -1134,7 +1152,11 @@ def _extract_heuristic(combined: str) -> LiveSummaryState:
             else:
                 rr_str = ""
 
-        spo2_m = re.search(r"(?:spo2|o2\s*sat|oxygen\s*saturation)\s*[:\s]*(\d{2,3})\s*%?", text, re.I)
+        spo2_m = re.search(
+            r"\b(?:spo2|sp\s*o2|o2\s*sat(?:uration)?|oxygen\s*sat(?:uration)?)\b\s*(?:is|was|of|at|:)?\s*(\d{2,3})(?![/\d.])\s*%?",
+            text,
+            re.I,
+        )
         if spo2_m:
             spo2_str = spo2_m.group(1) + "%"
         else:

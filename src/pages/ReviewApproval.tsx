@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { Button } from "@/components/ui/button";
-import { getReviewForm, saveReviewForm, approveSession, exportEmrSession, type ReviewFormData as ApiReviewFormData } from "@/lib/api";
+import { getReviewForm, getSession, saveReviewForm, approveSession, exportEmrSession, downloadSessionPdf, type ReviewFormData as ApiReviewFormData } from "@/lib/api";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -22,7 +22,10 @@ import {
   ClipboardList,
   Stethoscope,
   Activity,
-  ShieldCheck
+  ShieldCheck,
+  Download,
+  Save,
+  Lock
 } from "lucide-react";
 
 interface FormData {
@@ -85,16 +88,35 @@ const emptyFormData: FormData = {
 export default function ReviewApproval() {
   const navigate = useNavigate();
   const location = useLocation();
-  const sessionId = (location.state as { sessionId?: string } | null)?.sessionId;
+  const locationState = location.state as {
+    sessionId?: string;
+    viewMode?: "view" | "edit";
+    fromHistory?: boolean;
+    approved?: boolean;
+  } | null;
+  const sessionId = locationState?.sessionId;
+  const requestedMode = locationState?.viewMode;
+  const fromHistory = Boolean(locationState?.fromHistory);
 
   const [formData, setFormData] = useState<FormData>(emptyFormData);
   const [loading, setLoading] = useState(!!sessionId);
   const [error, setError] = useState<string | null>(null);
   const [isApproved, setIsApproved] = useState(false);
+  const [isRecordApproved, setIsRecordApproved] = useState(false);
+  const [isStatusVerified, setIsStatusVerified] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+  const [pdfDownloading, setPdfDownloading] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   const [emrExporting, setEmrExporting] = useState(false);
   const [handoffText, setHandoffText] = useState<string>("");
   const [handoffCopied, setHandoffCopied] = useState(false);
+
+  const isViewMode = requestedMode === "view" || isRecordApproved;
+  const isEditMode = requestedMode === "edit" && isStatusVerified && !isRecordApproved;
+  const isFormDisabled = isViewMode || !isStatusVerified;
 
   const buildSBAR = useCallback((f: FormData) => {
     const s = `S (Situation): ${f.chiefComplaint || "-"}${f.timeOfOnset ? `; onset ${f.timeOfOnset}` : ""}.
@@ -113,21 +135,116 @@ R (Recommendation): ${[f.investigationsOrdered, f.medicationsInterventions, f.di
 
   useEffect(() => {
     if (!sessionId) {
+      setIsRecordApproved(false);
+      setIsApproved(false);
+      setIsStatusVerified(false);
+      setStatusError(null);
       setLoading(false);
       return;
     }
-    getReviewForm(sessionId)
-      .then((data: ApiReviewFormData) => setFormData(data as FormData))
-      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load"))
-      .finally(() => setLoading(false));
-  }, [sessionId]);
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    setStatusError(null);
+    setSaveSuccess(null);
+    setPdfError(null);
+    setIsApproved(false);
+    setIsRecordApproved(false);
+    setIsStatusVerified(false);
+
+    Promise.allSettled([
+      getReviewForm(sessionId),
+      getSession(sessionId),
+    ])
+      .then(([formResult, sessionResult]) => {
+        if (cancelled) return;
+        if (formResult.status === "fulfilled") {
+          setFormData(formResult.value as FormData);
+        } else {
+          const err = formResult.reason;
+          setError(err instanceof Error ? err.message : "Failed to load");
+        }
+
+        if (sessionResult.status === "fulfilled") {
+          const sessionInfo = sessionResult.value;
+          setIsStatusVerified(true);
+          setIsRecordApproved(
+            sessionInfo.mode === "completed" || sessionInfo.listening_status === "locked"
+          );
+        } else {
+          setIsStatusVerified(false);
+          setStatusError(
+            "Unable to verify session approval status from the server. Editing, saving, approval, and PDF download are disabled."
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, requestedMode]);
 
   const updateField = useCallback(<K extends keyof FormData>(field: K, value: FormData[K]) => {
+    if (isFormDisabled) return;
+    setSaveSuccess(null);
     setFormData(prev => ({ ...prev, [field]: value }));
-  }, []);
+  }, [isFormDisabled]);
+
+  const handleSaveChanges = useCallback(async () => {
+    if (!sessionId || isFormDisabled) return;
+    setIsSaving(true);
+    setError(null);
+    setSaveSuccess(null);
+    try {
+      await saveReviewForm(sessionId, formData as ApiReviewFormData);
+      navigate("/review", {
+        replace: true,
+        state: {
+          sessionId,
+          viewMode: "view",
+          fromHistory: true,
+          approved: false,
+        },
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to save changes");
+    } finally {
+      setIsSaving(false);
+    }
+  }, [sessionId, formData, isFormDisabled, navigate]);
+
+  const handleSaveAsPending = useCallback(async () => {
+    if (!sessionId || isFormDisabled || isSaving || isSubmitting) return;
+    setIsSaving(true);
+    setError(null);
+    setSaveSuccess(null);
+    try {
+      await saveReviewForm(sessionId, formData as ApiReviewFormData);
+      navigate("/dashboard");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to save as pending");
+    } finally {
+      setIsSaving(false);
+    }
+  }, [sessionId, formData, isFormDisabled, isSaving, isSubmitting, navigate]);
+
+  const handleDownloadPdf = useCallback(async () => {
+    if (!sessionId || !isStatusVerified) return;
+    setPdfDownloading(true);
+    setPdfError(null);
+    try {
+      await downloadSessionPdf(sessionId);
+    } catch (e) {
+      setPdfError(e instanceof Error ? e.message : "Failed to download PDF");
+    } finally {
+      setPdfDownloading(false);
+    }
+  }, [sessionId, isStatusVerified]);
 
   const handleApprove = useCallback(async () => {
-    if (!sessionId) return;
+    if (!sessionId || !isStatusVerified || isRecordApproved) return;
     setIsSubmitting(true);
     setError(null);
     try {
@@ -150,7 +267,7 @@ R (Recommendation): ${[f.investigationsOrdered, f.medicationsInterventions, f.di
     } finally {
       setIsSubmitting(false);
     }
-  }, [sessionId, formData]);
+  }, [sessionId, formData, isStatusVerified, isRecordApproved]);
 
   const handleDownloadEmr = useCallback(async () => {
     if (!sessionId) return;
@@ -272,13 +389,37 @@ R (Recommendation): ${[f.investigationsOrdered, f.medicationsInterventions, f.di
         {error && <p className="text-sm text-destructive mt-2">{error}</p>}
         <div className="flex items-center gap-3">
           <span className="text-sm text-muted-foreground">Case ID: {sessionId}</span>
-          <Badge variant="outline" className="bg-primary/10 text-primary border-primary/30">
-            Pending Approval
+          <Badge variant="outline" className={!isStatusVerified ? "bg-destructive/10 text-destructive border-destructive/30" : isRecordApproved ? "bg-success/10 text-success border-success/30" : "bg-primary/10 text-primary border-primary/30"}>
+            {!isStatusVerified ? "Status Unverified" : isRecordApproved ? "Clinician Approved" : isViewMode ? "Read-Only View" : "Pending Approval"}
           </Badge>
         </div>
       </div>
 
-      <div className="space-y-6 mb-8">
+      {statusError && (
+        <div className="mb-6 p-4 rounded-lg border border-destructive/30 bg-destructive/10 flex items-center gap-3">
+          <Lock className="h-5 w-5 text-destructive shrink-0" />
+          <p className="text-sm text-destructive">{statusError}</p>
+        </div>
+      )}
+      {isStatusVerified && isRecordApproved && (
+        <div className="mb-6 p-4 rounded-lg border border-success/30 bg-success/5 flex items-center gap-3">
+          <Lock className="h-5 w-5 text-success shrink-0" />
+          <p className="text-sm text-foreground">
+            This clinical record has been finalized and approved. Editing is disabled to preserve record integrity.
+          </p>
+        </div>
+      )}
+      {saveSuccess && (
+        <div className="mb-6 p-4 rounded-lg border border-success/30 bg-success/10 text-sm text-success flex items-center justify-between gap-4">
+          <span>{saveSuccess}</span>
+          <Button variant="outline" size="sm" onClick={handleBackToDashboard}>
+            Back to History
+          </Button>
+        </div>
+      )}
+      {pdfError && <p className="text-sm text-destructive mb-4">{pdfError}</p>}
+
+      <fieldset disabled={isFormDisabled} className="space-y-6 mb-8 border-0 p-0 m-0 min-w-0">
         {/* Patient Identification */}
         <Card>
           <CardHeader className="pb-4">
@@ -400,6 +541,7 @@ R (Recommendation): ${[f.investigationsOrdered, f.medicationsInterventions, f.di
                   <div className="flex items-center space-x-2">
                     <Checkbox
                       id="orientationPerson"
+                      disabled={isFormDisabled}
                       checked={formData.orientationPerson}
                       onCheckedChange={(checked) => updateField("orientationPerson", checked as boolean)}
                     />
@@ -408,6 +550,7 @@ R (Recommendation): ${[f.investigationsOrdered, f.medicationsInterventions, f.di
                   <div className="flex items-center space-x-2">
                     <Checkbox
                       id="orientationPlace"
+                      disabled={isFormDisabled}
                       checked={formData.orientationPlace}
                       onCheckedChange={(checked) => updateField("orientationPlace", checked as boolean)}
                     />
@@ -416,6 +559,7 @@ R (Recommendation): ${[f.investigationsOrdered, f.medicationsInterventions, f.di
                   <div className="flex items-center space-x-2">
                     <Checkbox
                       id="orientationTime"
+                      disabled={isFormDisabled}
                       checked={formData.orientationTime}
                       onCheckedChange={(checked) => updateField("orientationTime", checked as boolean)}
                     />
@@ -608,6 +752,7 @@ R (Recommendation): ${[f.investigationsOrdered, f.medicationsInterventions, f.di
               <div className="space-y-3">
                 <Label className="text-sm text-muted-foreground">Consent Obtained</Label>
                 <RadioGroup
+                  disabled={isFormDisabled}
                   value={formData.consentObtained}
                   onValueChange={(value) => updateField("consentObtained", value)}
                   className="flex flex-wrap gap-6"
@@ -692,43 +837,140 @@ R (Recommendation): ${[f.investigationsOrdered, f.medicationsInterventions, f.di
             </p>
           </CardContent>
         </Card>
-      </div>
+      </fieldset>
 
       {/* Action Buttons */}
       <Card className="sticky bottom-4 border-2 shadow-lg">
         <CardContent className="py-6">
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
-            <p className="text-sm text-muted-foreground text-center sm:text-left">
-              By approving, you confirm the information is accurate and ready for hospital records.
-            </p>
-            <div className="flex gap-3">
-              <Button
-                onClick={handleRevise}
-                variant="outline"
-                className="gap-2"
-              >
-                <ArrowLeft className="h-4 w-4" />
-                Back to Intake
-              </Button>
-              <Button
-                onClick={handleApprove}
-                className="gap-2 bg-success hover:bg-success/90 min-w-[200px]"
-                disabled={isSubmitting}
-              >
-                {isSubmitting ? (
-                  <>
-                    <span className="h-4 w-4 border-2 border-success-foreground/30 border-t-success-foreground rounded-full animate-spin" />
-                    Saving...
-                  </>
-                ) : (
-                  <>
-                    <Check className="h-4 w-4" />
-                    Approve & Finalize Emergency Intake
-                  </>
-                )}
-              </Button>
+          {!isStatusVerified ? (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+              <p className="text-sm text-destructive text-center sm:text-left">
+                Approval status could not be verified. All write, approval, and PDF actions are locked.
+              </p>
+              <div className="flex flex-wrap gap-3">
+                <Button
+                  onClick={fromHistory ? handleBackToDashboard : handleRevise}
+                  variant="outline"
+                  className="gap-2"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  {fromHistory ? "Back to History" : "Back to Intake"}
+                </Button>
+              </div>
             </div>
-          </div>
+          ) : isViewMode ? (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+              <p className="text-sm text-muted-foreground text-center sm:text-left">
+                {isRecordApproved
+                  ? "Viewing finalized clinical record in read-only mode."
+                  : "Viewing clinical record in read-only mode. You can download the draft PDF or approve to finalize."}
+              </p>
+              <div className="flex flex-wrap gap-3">
+                <Button
+                  onClick={handleBackToDashboard}
+                  variant="outline"
+                  className="gap-2"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  Back to History
+                </Button>
+                <Button
+                  onClick={handleDownloadPdf}
+                  variant="outline"
+                  disabled={pdfDownloading || isSubmitting}
+                  className="gap-2"
+                >
+                  <Download className="h-4 w-4" />
+                  {pdfDownloading ? "Downloading PDF..." : "Download Summary (PDF)"}
+                </Button>
+                {!isRecordApproved && (
+                  <Button
+                    onClick={handleApprove}
+                    className="gap-2 bg-success hover:bg-success/90 min-w-[200px]"
+                    disabled={isSubmitting || pdfDownloading}
+                  >
+                    {isSubmitting ? (
+                      <>
+                        <span className="h-4 w-4 border-2 border-success-foreground/30 border-t-success-foreground rounded-full animate-spin" />
+                        Approving...
+                      </>
+                    ) : (
+                      <>
+                        <Check className="h-4 w-4" />
+                        Approve & Finalize Emergency Intake
+                      </>
+                    )}
+                  </Button>
+                )}
+              </div>
+            </div>
+          ) : isEditMode ? (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+              <p className="text-sm text-muted-foreground text-center sm:text-left">
+                Save your changes to return to read-only View Form.
+              </p>
+              <div className="flex flex-wrap gap-3">
+                <Button
+                  onClick={handleBackToDashboard}
+                  variant="outline"
+                  className="gap-2"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  Back to History
+                </Button>
+                <Button
+                  onClick={handleSaveChanges}
+                  disabled={isSaving}
+                  className="gap-2"
+                >
+                  <Save className="h-4 w-4" />
+                  {isSaving ? "Saving Changes..." : "Save Changes"}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
+              <p className="text-sm text-muted-foreground text-center sm:text-left">
+                By approving, you confirm the information is accurate and ready for hospital records.
+              </p>
+              <div className="flex flex-wrap gap-3">
+                <Button
+                  onClick={fromHistory ? handleBackToDashboard : handleRevise}
+                  variant="outline"
+                  className="gap-2"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                  {fromHistory ? "Back to History" : "Back to Intake"}
+                </Button>
+                <Button
+                  onClick={handleSaveAsPending}
+                  variant="secondary"
+                  disabled={isSaving || isSubmitting}
+                  className="gap-2"
+                >
+                  <Save className="h-4 w-4" />
+                  {isSaving ? "Saving..." : "Save as Pending"}
+                </Button>
+                <Button
+                  onClick={handleApprove}
+                  className="gap-2 bg-success hover:bg-success/90 min-w-[200px]"
+                  disabled={isSubmitting || isSaving}
+                >
+                  {isSubmitting ? (
+                    <>
+                      <span className="h-4 w-4 border-2 border-success-foreground/30 border-t-success-foreground rounded-full animate-spin" />
+                      Saving...
+                    </>
+                  ) : (
+                    <>
+                      <Check className="h-4 w-4" />
+                      Approve & Finalize Emergency Intake
+                    </>
+                  )}
+                </Button>
+              </div>
+            </div>
+          )}
         </CardContent>
       </Card>
     </div>

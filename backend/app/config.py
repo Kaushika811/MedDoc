@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     sarvam_fallback_to_whisper: bool = True
     sarvam_poll_interval: int = 2
     sarvam_timeout_seconds: int = 120
+    database_url: str = ""
 
     class Config:
         env_file = ".env"

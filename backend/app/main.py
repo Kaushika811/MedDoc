@@ -5,13 +5,15 @@ from fastapi.middleware.cors import CORSMiddleware
 
 app_logger = logging.getLogger("app")
 app_logger.setLevel(logging.INFO)
-if not app_logger.handlers:
+if not any(h.get_name() == "meddoc_app_stream" for h in app_logger.handlers):
     _handler = logging.StreamHandler()
+    _handler.set_name("meddoc_app_stream")
     _handler.setLevel(logging.INFO)
     _handler.setFormatter(logging.Formatter("%(levelname)s:     %(name)s - %(message)s"))
     app_logger.addHandler(_handler)
 app_logger.propagate = False
 
+from app.database import init_db
 from app.routers import dashboard, pipeline, sessions
 from app.store import store
 
@@ -42,10 +44,14 @@ app.include_router(dashboard.router)
 
 @app.on_event("startup")
 def load_demo_sessions():
-    """Load demo sessions at startup for hackathon fallback."""
-    import logging
+    """Initialize PostgreSQL tables and load demo sessions if not already present."""
     logger = logging.getLogger(__name__)
-    
+    try:
+        init_db()
+    except Exception as exc:
+        logger.exception("Database initialization failed during startup: %s", exc)
+        raise
+
     loaded1 = store.load_demo_session("demo/demo_session.json")
     if loaded1:
         logger.info("Demo session DEMO-CASE-1 (non-emergency) loaded successfully")

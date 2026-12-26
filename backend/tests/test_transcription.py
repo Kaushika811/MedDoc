@@ -284,9 +284,32 @@ class TestRouterBehavior(unittest.TestCase):
         self.client = TestClient(app)
 
     def test_sessions_upload_audio_preserves_unknown_and_uses_threadpool(self):
-        from app.models import CaseContext
         session_id = "TEST-SESSION-UNKNOWN"
-        store.create(session_id, CaseContext.emergency)
+        fake_session = {
+            "id": session_id,
+            "context": "emergency",
+            "mode": "passive-listening",
+            "listening_status": "on",
+            "transcript": [],
+        }
+
+        class FakeStore:
+            def get(self, sid):
+                return fake_session if sid == session_id else None
+
+            def append_transcript_lines(self, sid, new_lines):
+                base = len(fake_session["transcript"])
+                persisted = [
+                    {
+                        "id": base + i + 1,
+                        "text": item["text"],
+                        "speaker": item["speaker"],
+                        "timestamp": item["timestamp"],
+                    }
+                    for i, item in enumerate(new_lines)
+                ]
+                fake_session["transcript"].extend(persisted)
+                return persisted
 
         mocked_lines = [
             TranscriptLine(id=1, text="Unclear utterance one.", speaker="Unknown", timestamp="00:01"),
@@ -299,7 +322,10 @@ class TestRouterBehavior(unittest.TestCase):
             threadpool_calls.append(func.__name__)
             return mocked_lines
 
-        with patch("app.routers.sessions.run_in_threadpool", side_effect=spy_run_in_threadpool):
+        with (
+            patch("app.routers.sessions.store", FakeStore()),
+            patch("app.routers.sessions.run_in_threadpool", side_effect=spy_run_in_threadpool),
+        ):
             resp = self.client.post(
                 f"/api/sessions/{session_id}/audio",
                 files={"file": ("chunk.webm", b"x" * 1500, "audio/webm")},
@@ -338,11 +364,18 @@ class TestRouterBehavior(unittest.TestCase):
         self.assertEqual(resp.json(), expected_result)
 
     def test_app_logging_enables_info_without_duplicate_handlers(self):
+        import importlib
         import logging
+        import app.main as app_main
 
         app_logger = logging.getLogger("app")
         self.assertEqual(transcription.logger.getEffectiveLevel(), logging.INFO)
-        self.assertEqual(len(app_logger.handlers), 1)
+        meddoc_handlers = [h for h in app_logger.handlers if h.get_name() == "meddoc_app_stream"]
+        self.assertEqual(len(meddoc_handlers), 1)
+
+        importlib.reload(app_main)
+        meddoc_handlers_after_reload = [h for h in app_logger.handlers if h.get_name() == "meddoc_app_stream"]
+        self.assertEqual(len(meddoc_handlers_after_reload), 1)
 
 
 if __name__ == "__main__":
